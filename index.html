@@ -1,0 +1,1176 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>CRM Pro - Version Professionnelle</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
+    <style>
+        * { touch-action: manipulation; }
+        .toast { transition: all 0.3s ease; }
+        button, .touch-target { min-height: 44px; }
+        .loading-spinner {
+            border: 3px solid #f3f3f3;
+            border-top: 3px solid #6366f1;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+            margin: 20px auto;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        .kanban-column {
+            min-height: 400px;
+            transition: all 0.2s;
+        }
+        .kanban-card {
+            cursor: grab;
+            transition: all 0.2s;
+        }
+        .kanban-card:active {
+            cursor: grabbing;
+        }
+        .kanban-card.dragging {
+            opacity: 0.5;
+        }
+        .drag-over {
+            background-color: #e0e7ff;
+            border: 2px dashed #4f46e5;
+        }
+        .pagination-btn {
+            transition: all 0.2s;
+        }
+        .pagination-btn:active {
+            transform: scale(0.95);
+        }
+    </style>
+</head>
+<body class="bg-gray-100">
+
+<div id="app" class="max-w-6xl mx-auto bg-white shadow-xl min-h-screen relative"></div>
+
+<script>
+    // ============ CONFIGURATION SUPABASE ============
+const SUPABASE_URL = "https://vzfichtcbrasvwxpntpr.supabase.co";
+const SUPABASE_KEY = "sb_publishable_jetI_1zJzLS5wD6ACdc6RA_hHi-rMeN";
+const ADMIN_EMAIL = "elaidi.aziz10.if@gmail.com";  // Gardez votre email admin
+
+    // Configuration API IA (DeepSeek/OpenAI)
+    // À configurer dans les paramètres après déploiement
+    let AI_API_KEY = localStorage.getItem('ai_api_key') || '';
+    let AI_API_URL = localStorage.getItem('ai_api_url') || 'https://api.deepseek.com/v1/chat/completions';
+    let AI_MODEL = localStorage.getItem('ai_model') || 'deepseek-chat';
+
+    let supabase = null;
+    let currentUser = null;
+    let currentRole = "user";
+    let contacts = [];
+    let activities = [];
+    let selectedContacts = new Set();
+    let charts = null;
+    let currentPage = 'dashboard';
+    let currentFilters = { status: 'all', search: '', source: 'all' };
+    let pagination = { page: 1, limit: 20, total: 0 };
+    let searchTimeout = null;
+    let campaigns = [];
+    let kanbanSortable = null;
+
+    // ============ INITIALISATION SUPABASE ============
+    async function initSupabase() {
+        const { createClient } = supabaseJs;
+        supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+        
+        // Vérifier la session
+        const { data: { session } } = await supabase.auth.getSession();
+        
+        if (session && session.user) {
+            currentUser = session.user;
+            currentRole = currentUser.email === ADMIN_EMAIL ? 'admin' : 'user';
+            await loadDataFromCloud();
+            renderMainApp();
+        } else {
+            renderLoginScreen();
+        }
+        
+        // Écouter les changements d'auth
+        supabase.auth.onAuthStateChange(async (event, session) => {
+            if (session && session.user) {
+                currentUser = session.user;
+                currentRole = currentUser.email === ADMIN_EMAIL ? 'admin' : 'user';
+                await loadDataFromCloud();
+                renderMainApp();
+            } else {
+                currentUser = null;
+                renderLoginScreen();
+            }
+        });
+    }
+    
+    // ============ CHARGEMENT DES DONNÉES CLOUD ============
+    async function loadDataFromCloud() {
+        if (!currentUser) return;
+        
+        showLoading(true);
+        
+        try {
+            // Charger les contacts
+            let query = supabase.from('contacts').select('*', { count: 'exact' });
+            if (currentRole !== 'admin') {
+                query = query.eq('user_id', currentUser.id);
+            }
+            
+            const { data: contactsData, error: contactsError, count } = await query.order('created_at', { ascending: false });
+            
+            if (!contactsError) {
+                contacts = contactsData || [];
+                pagination.total = count || contacts.length;
+            }
+            
+            // Charger les activités
+            const { data: activitiesData } = await supabase.from('activities').select('*').order('created_at', { ascending: false }).limit(500);
+            activities = activitiesData || [];
+            
+            // Mettre à jour les scores IA
+            await updateAllLeadScores();
+            
+        } catch (error) {
+            console.error("Erreur chargement:", error);
+            showToast("Erreur de chargement des données", "error");
+        }
+        
+        showLoading(false);
+    }
+    
+    function showLoading(show) {
+        const loader = document.getElementById('globalLoader');
+        if (loader) {
+            loader.style.display = show ? 'flex' : 'none';
+        } else if (show) {
+            const div = document.createElement('div');
+            div.id = 'globalLoader';
+            div.className = 'fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50';
+            div.innerHTML = '<div class="bg-white rounded-xl p-6"><div class="loading-spinner"></div><p class="mt-2 text-sm">Chargement...</p></div>';
+            document.body.appendChild(div);
+        } else {
+            const existing = document.getElementById('globalLoader');
+            if (existing) existing.remove();
+        }
+    }
+    
+    // ============ IA VIA API DEEPSEEK ============
+    async function callAIApi(prompt, context = {}) {
+        if (!AI_API_KEY) {
+            // Mode fallback - génération locale améliorée
+            return generateLocalAIMessage(context.contact, context.type);
+        }
+        
+        try {
+            const response = await fetch(AI_API_URL, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${AI_API_KEY}`
+                },
+                body: JSON.stringify({
+                    model: AI_MODEL,
+                    messages: [
+                        {
+                            role: 'system',
+                            content: `Tu es un assistant CRM expert en prospection commerciale. 
+                            Tu dois générer des messages professionnels, personnalisés et persuasifs.
+                            Adapte ton ton au contexte : formel pour les emails, plus direct pour WhatsApp/SMS.
+                            Inclus toujours le prénom du contact et le nom de son entreprise si disponibles.`
+                        },
+                        {
+                            role: 'user',
+                            content: prompt
+                        }
+                    ],
+                    temperature: 0.7,
+                    max_tokens: 500
+                })
+            });
+            
+            const data = await response.json();
+            if (data.choices && data.choices[0]) {
+                return data.choices[0].message.content;
+            }
+            throw new Error("Réponse API invalide");
+        } catch (error) {
+            console.error("Erreur API IA:", error);
+            return generateLocalAIMessage(context.contact, context.type);
+        }
+    }
+    
+    function generateLocalAIMessage(contact, type = 'email') {
+        const prenom = contact.prenom || contact.nom || 'Client';
+        const societe = contact.societe || 'votre entreprise';
+        const score = contact.lead_score || 50;
+        
+        let templates = {
+            email: {
+                high: `Bonjour ${prenom},
+
+Je fais suite à notre échange concernant ${societe}. Nos solutions CRM pourraient vous aider à augmenter votre productivité de 30%.
+
+Avez-vous 15 minutes cette semaine pour une démonstration personnalisée ?
+
+Bien cordialement,
+${currentUser?.email?.split('@')[0] || 'L\'équipe CRM'}`,
+                medium: `Bonjour ${prenom},
+
+Je reviens vers vous concernant ${societe}. Notre solution CRM pourrait parfaitement s'adapter à vos besoins.
+
+Souhaitez-vous que nous échangions rapidement pour en parler ?
+
+Cordialement.`,
+                low: `Bonjour ${prenom},
+
+Je me permets de vous contacter car nous aidons les entreprises comme ${societe} à mieux gérer leur prospection.
+
+Accepteriez-vous un appel de 5 minutes pour vous présenter nos services ?
+
+Cordialement.`
+            },
+            whatsapp: {
+                high: `Bonjour ${prenom} 👋\n\nPrêt pour la démo CRM cette semaine ? 📅 Je suis dispo mercredi ou jeudi.`,
+                medium: `Bonjour ${prenom} 👋\n\nAvez-vous eu le temps de réfléchir à notre proposition CRM ? 🚀`,
+                low: `Bonjour ${prenom} 👋\n\nJe vous contacte car nous aidons les pros à mieux gérer leurs clients. Intéressé pour en savoir plus ?`
+            },
+            sms: {
+                high: `${prenom}, disponible pour démo CRM cette semaine ? Répondez OK pour que je vous appelle.`,
+                medium: `${prenom}, avez-vous pu consulter notre proposition CRM ? Besoin d'infos ?`,
+                low: `${prenom}, nous aidons les entreprises à mieux prospecter. 5 min pour vous présenter ?`
+            }
+        };
+        
+        let level = score > 70 ? 'high' : score > 40 ? 'medium' : 'low';
+        return templates[type][level];
+    }
+    
+    async function generateAIMessageForContact(contact, type) {
+        const prompt = `Génère un message professionnel de type "${type}" pour prospecter ${contact.prenom || contact.nom} de l'entreprise ${contact.societe || 'inconnue'}.
+        Le but est de fixer un rendez-vous ou de relancer. Sois concis et persuasif.`;
+        
+        return await callAIApi(prompt, { contact, type });
+    }
+    
+    // ============ MISE À JOUR DES SCORES IA ============
+    async function updateAllLeadScores() {
+        for (const contact of contacts) {
+            const score = await calculateLeadScore(contact);
+            if (contact.lead_score !== score) {
+                await supabase.from('contacts').update({ lead_score: score }).eq('id', contact.id);
+                contact.lead_score = score;
+            }
+        }
+    }
+    
+    async function calculateLeadScore(contact) {
+        let score = 0;
+        
+        // Score basé sur le statut
+        const statusScores = { 'lead': 30, 'À rappeler': 50, 'Client': 80, 'Pas intéressé': 10 };
+        score += statusScores[contact.status] || 20;
+        
+        // Activités récentes
+        const contactActivities = activities.filter(a => a.contact_id === contact.id);
+        const lastActivity = contactActivities[0];
+        if (lastActivity) {
+            const daysSinceLast = (new Date() - new Date(lastActivity.created_at)) / (1000 * 60 * 60 * 24);
+            if (daysSinceLast < 7) score += 20;
+            else if (daysSinceLast < 30) score += 10;
+        }
+        
+        // CA estimé
+        if (contact.ca_estime > 10000) score += 20;
+        else if (contact.ca_estime > 5000) score += 10;
+        
+        // Contacts complets
+        if (contact.email && contact.email.includes('@')) score += 10;
+        if (contact.phone && contact.phone.length > 8) score += 10;
+        
+        return Math.min(score, 100);
+    }
+    
+    // ============ CAMPAGNES WHATSAPP EN MASSE ============
+    async function createCampaign(name, contactIds, messageTemplate, type = 'whatsapp') {
+        const campaign = {
+            id: Date.now().toString(),
+            name,
+            contact_ids: contactIds,
+            message_template: messageTemplate,
+            type,
+            status: 'pending',
+            sent_count: 0,
+            created_at: new Date().toISOString(),
+            created_by: currentUser.id
+        };
+        
+        campaigns.push(campaign);
+        await supabase.from('campaigns').insert(campaign);
+        showToast(`Campagne "${name}" créée avec ${contactIds.length} contacts`, "success");
+        
+        // Démarrer l'envoi
+        executeCampaign(campaign);
+    }
+    
+    async function executeCampaign(campaign) {
+        showToast(`📨 Envoi de la campagne "${campaign.name}"...`, "info");
+        
+        let sent = 0;
+        for (const contactId of campaign.contact_ids) {
+            const contact = contacts.find(c => c.id === contactId);
+            if (contact && contact.phone) {
+                const message = campaign.message_template
+                    .replace(/{prenom}/g, contact.prenom || 'Client')
+                    .replace(/{nom}/g, contact.nom || '')
+                    .replace(/{societe}/g, contact.societe || 'votre entreprise');
+                
+                if (campaign.type === 'whatsapp') {
+                    window.open(`https://wa.me/${contact.phone.replace(/\D/g, '')}?text=${encodeURIComponent(message)}`, '_blank');
+                } else if (campaign.type === 'sms') {
+                    // Pour SMS, on ouvre l'application SMS par défaut
+                    window.open(`sms:${contact.phone}?body=${encodeURIComponent(message)}`, '_blank');
+                }
+                
+                // Attendre un peu entre les envois
+                await new Promise(r => setTimeout(r, 500));
+                sent++;
+                
+                // Ajouter à l'historique
+                await supabase.from('activities').insert({
+                    contact_id: contactId,
+                    user_id: currentUser.id,
+                    type: campaign.type,
+                    message: `Message campagne "${campaign.name}": ${message.substring(0, 100)}`,
+                    metadata: { campaign_id: campaign.id }
+                });
+            }
+        }
+        
+        await supabase.from('campaigns').update({ status: 'completed', sent_count: sent }).eq('id', campaign.id);
+        showToast(`✅ Campagne terminée: ${sent} messages envoyés`, "success");
+    }
+    
+    // ============ ENVOI D'EMAIL RÉEL VIA EMAILJS ============
+    // Configuration EmailJS (à configurer dans les paramètres)
+    let EMAILJS_SERVICE_ID = localStorage.getItem('emailjs_service_id') || '';
+    let EMAILJS_TEMPLATE_ID = localStorage.getItem('emailjs_template_id') || '';
+    let EMAILJS_PUBLIC_KEY = localStorage.getItem('emailjs_public_key') || '';
+    
+    async function sendRealEmail(to, subject, body, contactId) {
+        if (!EMAILJS_SERVICE_ID || !EMAILJS_TEMPLATE_ID || !EMAILJS_PUBLIC_KEY) {
+            // Mode fallback: copie dans le presse-papier
+            navigator.clipboard.writeText(body);
+            showToast("📋 Email copié (configurez EmailJS pour l'envoi réel)", "info");
+            return false;
+        }
+        
+        try {
+            // Charger EmailJS dynamiquement
+            if (typeof emailjs === 'undefined') {
+                await loadScript('https://cdn.jsdelivr.net/npm/@emailjs/browser@3/dist/email.min.js');
+                emailjs.init(EMAILJS_PUBLIC_KEY);
+            }
+            
+            await emailjs.send(EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, {
+                to_email: to,
+                subject: subject,
+                message: body,
+                from_name: currentUser?.email?.split('@')[0] || 'CRM Pro'
+            });
+            
+            // Enregistrer l'activité
+            await supabase.from('activities').insert({
+                contact_id: contactId,
+                user_id: currentUser.id,
+                type: 'email',
+                message: `Email envoyé: ${subject}`,
+                metadata: { subject, to }
+            });
+            
+            return true;
+        } catch (error) {
+            console.error("Erreur envoi email:", error);
+            showToast("Erreur d'envoi d'email", "error");
+            return false;
+        }
+    }
+    
+    function loadScript(src) {
+        return new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = src;
+            script.onload = resolve;
+            script.onerror = reject;
+            document.head.appendChild(script);
+        });
+    }
+    
+    // ============ IMPORT EXCEL OPTIMISÉ ============
+    async function importExcelFile(file, onProgress) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = async function(e) {
+                try {
+                    const data = new Uint8Array(e.target.result);
+                    const workbook = XLSX.read(data, { type: 'array' });
+                    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+                    const rows = XLSX.utils.sheet_to_json(sheet);
+                    
+                    const parsedContacts = [];
+                    const errors = [];
+                    
+                    for (let i = 0; i < rows.length; i++) {
+                        if (onProgress) onProgress(i + 1, rows.length);
+                        
+                        const row = rows[i];
+                        const contact = {
+                            user_id: currentUser.id,
+                            prenom: row.prenom || row.prénom || row.first_name || row.firstname || '',
+                            nom: row.nom || row.lastname || row.surname || '',
+                            email: row.email || row.mail || '',
+                            phone: row.telephone || row.tel || row.phone || row.gsm || '',
+                            societe: row.societe || row.entreprise || row.company || '',
+                            poste: row.poste || row.title || row.fonction || '',
+                            adresse: row.adresse || row.address || '',
+                            ville: row.ville || row.city || '',
+                            code_postal: row.code_postal || row.zip || '',
+                            status: row.statut || row.status || 'lead',
+                            notes: row.notes || row.commentaire || '',
+                            ca_estime: parseFloat(row.ca_estime) || 0,
+                            source: 'import',
+                            lead_score: 0
+                        };
+                        
+                        if (!contact.email && !contact.phone) {
+                            errors.push(`Ligne ${i + 1}: email ou téléphone manquant`);
+                            continue;
+                        }
+                        
+                        parsedContacts.push(contact);
+                    }
+                    
+                    // Insertion en batch
+                    if (parsedContacts.length > 0) {
+                        const { error } = await supabase.from('contacts').insert(parsedContacts);
+                        if (error) throw error;
+                    }
+                    
+                    resolve({ inserted: parsedContacts.length, errors, total: rows.length });
+                } catch(err) {
+                    reject(err);
+                }
+            };
+            reader.onerror = reject;
+            reader.readAsArrayBuffer(file);
+        });
+    }
+    
+    // ============ RENDU INTERFACE ============
+    function showToast(msg, type = "info") {
+        let toast = document.getElementById('toast');
+        if (!toast) {
+            toast = document.createElement('div');
+            toast.id = 'toast';
+            toast.className = 'fixed bottom-20 left-4 right-4 z-50';
+            document.body.appendChild(toast);
+        }
+        const colors = { success: 'bg-green-600', error: 'bg-red-600', warning: 'bg-orange-500', info: 'bg-blue-600' };
+        toast.innerHTML = `<div class="${colors[type]} text-white p-3 rounded-xl shadow-lg text-center text-sm">${msg}</div>`;
+        setTimeout(() => { if(toast) toast.innerHTML = ''; }, 3000);
+    }
+    
+    function renderLoginScreen() {
+        const app = document.getElementById('app');
+        app.innerHTML = `
+            <div class="min-h-screen flex items-center justify-center bg-gradient-to-br from-indigo-500 to-purple-600 p-4">
+                <div class="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl">
+                    <div class="text-center mb-6">
+                        <i class="fas fa-chart-line text-5xl text-indigo-600"></i>
+                        <h1 class="text-3xl font-bold text-gray-800 mt-2">CRM Pro</h1>
+                        <p class="text-gray-500 text-sm">Gestion commerciale professionnelle</p>
+                    </div>
+                    <div class="flex mb-4 border-b">
+                        <button id="tabLogin" class="w-1/2 py-2 font-semibold text-indigo-600 border-b-2 border-indigo-600">Connexion</button>
+                        <button id="tabSignup" class="w-1/2 py-2 font-semibold text-gray-500">Inscription</button>
+                    </div>
+                    <div id="loginPanel">
+                        <input type="email" id="loginEmail" placeholder="Email" class="w-full p-3 border rounded-xl mb-3">
+                        <input type="password" id="loginPassword" placeholder="Mot de passe" class="w-full p-3 border rounded-xl mb-4">
+                        <button id="doLogin" class="w-full bg-indigo-600 text-white py-3 rounded-xl font-bold">Se connecter</button>
+                    </div>
+                    <div id="signupPanel" style="display:none;">
+                        <input type="text" id="signupName" placeholder="Nom complet" class="w-full p-3 border rounded-xl mb-3">
+                        <input type="email" id="signupEmail" placeholder="Email" class="w-full p-3 border rounded-xl mb-3">
+                        <input type="password" id="signupPassword" placeholder="Mot de passe (min 6)" class="w-full p-3 border rounded-xl mb-4">
+                        <button id="doSignup" class="w-full bg-green-600 text-white py-3 rounded-xl font-bold">Créer un compte</button>
+                    </div>
+                </div>
+            </div>
+        `;
+        
+        document.getElementById('doLogin').onclick = async () => {
+            const email = document.getElementById('loginEmail').value;
+            const password = document.getElementById('loginPassword').value;
+            const { error } = await supabase.auth.signInWithPassword({ email, password });
+            if (error) showToast(error.message, 'error');
+        };
+        
+        document.getElementById('doSignup').onclick = async () => {
+            const email = document.getElementById('signupEmail').value;
+            const password = document.getElementById('signupPassword').value;
+            const { error } = await supabase.auth.signUp({ email, password });
+            if (error) showToast(error.message, 'error');
+            else showToast("Inscription réussie ! Connectez-vous", 'success');
+        };
+        
+        document.getElementById('tabLogin').onclick = () => {
+            document.getElementById('loginPanel').style.display = 'block';
+            document.getElementById('signupPanel').style.display = 'none';
+        };
+        
+        document.getElementById('tabSignup').onclick = () => {
+            document.getElementById('loginPanel').style.display = 'none';
+            document.getElementById('signupPanel').style.display = 'block';
+        };
+    }
+    
+    function renderMainApp() {
+        const app = document.getElementById('app');
+        const roleBadge = currentRole === 'admin' ? '👑 Admin' : '👤 User';
+        
+        app.innerHTML = `
+            <div class="bg-white shadow-sm sticky top-0 z-10 p-3 flex justify-between items-center border-b">
+                <div class="font-bold text-lg">CRM Pro</div>
+                <div class="flex gap-2 items-center">
+                    <div class="text-xs bg-gray-200 px-2 py-1 rounded-full">${roleBadge}</div>
+                    <button id="settingsBtn" class="text-gray-600"><i class="fas fa-cog text-xl"></i></button>
+                    <button id="logoutBtn" class="text-red-500"><i class="fas fa-sign-out-alt text-xl"></i></button>
+                </div>
+            </div>
+            <div class="p-3">
+                <div class="flex gap-2 mb-4 overflow-x-auto pb-2">
+                    <button data-page="dashboard" class="page-nav px-4 py-2 rounded-full bg-indigo-600 text-white">Dashboard</button>
+                    <button data-page="contacts" class="page-nav px-4 py-2 rounded-full bg-gray-200">Contacts</button>
+                    <button data-page="kanban" class="page-nav px-4 py-2 rounded-full bg-gray-200">Kanban</button>
+                    <button data-page="campaigns" class="page-nav px-4 py-2 rounded-full bg-gray-200">📢 Campagnes</button>
+                    <button data-page="ia" class="page-nav px-4 py-2 rounded-full bg-gray-200">🤖 IA</button>
+                </div>
+                <div id="pageContainer">
+                    <div class="loading-spinner"></div>
+                </div>
+            </div>
+        `;
+        
+        document.getElementById('logoutBtn').onclick = () => supabase.auth.signOut();
+        document.getElementById('settingsBtn').onclick = () => showSettingsModal();
+        
+        document.querySelectorAll('.page-nav').forEach(btn => {
+            btn.onclick = () => switchPage(btn.dataset.page);
+        });
+        
+        switchPage('dashboard');
+    }
+    
+    function showSettingsModal() {
+        const modal = document.createElement('div');
+        modal.className = 'fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4';
+        modal.innerHTML = `
+            <div class="bg-white rounded-xl max-w-md w-full max-h-[80vh] overflow-y-auto">
+                <div class="p-4 border-b">
+                    <h3 class="font-bold text-lg">⚙️ Paramètres</h3>
+                </div>
+                <div class="p-4 space-y-4">
+                    <div>
+                        <label class="block text-sm font-medium mb-1">API IA (DeepSeek/OpenAI)</label>
+                        <input type="text" id="aiApiKey" placeholder="Clé API" class="w-full border rounded-lg p-2 text-sm" value="${AI_API_KEY}">
+                        <input type="text" id="aiApiUrl" placeholder="URL API" class="w-full border rounded-lg p-2 text-sm mt-2" value="${AI_API_URL}">
+                        <select id="aiModel" class="w-full border rounded-lg p-2 text-sm mt-2">
+                            <option value="deepseek-chat" ${AI_MODEL === 'deepseek-chat' ? 'selected' : ''}>DeepSeek Chat</option>
+                            <option value="gpt-3.5-turbo" ${AI_MODEL === 'gpt-3.5-turbo' ? 'selected' : ''}>GPT-3.5 Turbo</option>
+                            <option value="gpt-4" ${AI_MODEL === 'gpt-4' ? 'selected' : ''}>GPT-4</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-sm font-medium mb-1">EmailJS (pour envoi d'emails réel)</label>
+                        <input type="text" id="emailjsServiceId" placeholder="Service ID" class="w-full border rounded-lg p-2 text-sm" value="${EMAILJS_SERVICE_ID}">
+                        <input type="text" id="emailjsTemplateId" placeholder="Template ID" class="w-full border rounded-lg p-2 text-sm mt-2" value="${EMAILJS_TEMPLATE_ID}">
+                        <input type="text" id="emailjsPublicKey" placeholder="Public Key" class="w-full border rounded-lg p-2 text-sm mt-2" value="${EMAILJS_PUBLIC_KEY}">
+                    </div>
+                    <button id="saveSettings" class="w-full bg-indigo-600 text-white py-2 rounded-lg">💾 Sauvegarder</button>
+                </div>
+                <div class="p-4 border-t">
+                    <button id="closeSettings" class="w-full bg-gray-200 py-2 rounded-lg">Fermer</button>
+                </div>
+            </div>
+        `;
+        
+        document.body.appendChild(modal);
+        
+        document.getElementById('saveSettings').onclick = () => {
+            AI_API_KEY = document.getElementById('aiApiKey').value;
+            AI_API_URL = document.getElementById('aiApiUrl').value;
+            AI_MODEL = document.getElementById('aiModel').value;
+            EMAILJS_SERVICE_ID = document.getElementById('emailjsServiceId').value;
+            EMAILJS_TEMPLATE_ID = document.getElementById('emailjsTemplateId').value;
+            EMAILJS_PUBLIC_KEY = document.getElementById('emailjsPublicKey').value;
+            
+            localStorage.setItem('ai_api_key', AI_API_KEY);
+            localStorage.setItem('ai_api_url', AI_API_URL);
+            localStorage.setItem('ai_model', AI_MODEL);
+            localStorage.setItem('emailjs_service_id', EMAILJS_SERVICE_ID);
+            localStorage.setItem('emailjs_template_id', EMAILJS_TEMPLATE_ID);
+            localStorage.setItem('emailjs_public_key', EMAILJS_PUBLIC_KEY);
+            
+            showToast("Paramètres sauvegardés", "success");
+            modal.remove();
+        };
+        
+        document.getElementById('closeSettings').onclick = () => modal.remove();
+    }
+    
+    async function switchPage(page) {
+        currentPage = page;
+        const container = document.getElementById('pageContainer');
+        container.innerHTML = '<div class="loading-spinner"></div>';
+        
+        await loadDataFromCloud();
+        
+        if (page === 'dashboard') renderDashboard(container);
+        else if (page === 'contacts') renderContacts(container);
+        else if (page === 'kanban') renderKanban(container);
+        else if (page === 'campaigns') renderCampaigns(container);
+        else if (page === 'ia') renderIAPage(container);
+    }
+    
+    function renderDashboard(container) {
+        const stats = {
+            total: contacts.length,
+            leads: contacts.filter(c => c.status === 'lead').length,
+            clients: contacts.filter(c => c.status === 'Client').length,
+            toCall: contacts.filter(c => c.status === 'À rappeler').length,
+            lost: contacts.filter(c => c.status === 'Pas intéressé').length,
+            avgScore: contacts.length ? Math.round(contacts.reduce((s, c) => s + (c.lead_score || 0), 0) / contacts.length) : 0,
+            totalCa: contacts.reduce((s, c) => s + (c.ca_estime || 0), 0)
+        };
+        
+        const conversionRate = stats.total ? ((stats.clients / stats.total) * 100).toFixed(1) : 0;
+        
+        container.innerHTML = `
+            <div class="space-y-4">
+                <div class="grid grid-cols-2 gap-3 text-center bg-white p-3 rounded-xl shadow">
+                    <div><div class="text-2xl font-bold text-indigo-600">${stats.total}</div><div class="text-xs">Total contacts</div></div>
+                    <div><div class="text-2xl font-bold text-green-600">${conversionRate}%</div><div class="text-xs">Conversion</div></div>
+                    <div><div class="text-2xl font-bold text-blue-600">${stats.totalCa.toLocaleString()}€</div><div class="text-xs">CA potentiel</div></div>
+                    <div><div class="text-2xl font-bold text-purple-600">${stats.avgScore}</div><div class="text-xs">Score moyen</div></div>
+                </div>
+                
+                <div class="bg-white p-3 rounded-xl shadow">
+                    <canvas id="statsChart" height="200"></canvas>
+                </div>
+                
+                <div class="bg-white p-3 rounded-xl shadow">
+                    <h3 class="font-bold mb-3">📊 Pipeline</h3>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="bg-blue-50 p-3 rounded-xl text-center"><div class="text-sm">Leads</div><div class="text-2xl font-bold">${stats.leads}</div></div>
+                        <div class="bg-green-50 p-3 rounded-xl text-center"><div class="text-sm">Clients</div><div class="text-2xl font-bold">${stats.clients}</div></div>
+                        <div class="bg-yellow-50 p-3 rounded-xl text-center"><div class="text-sm">À rappeler</div><div class="text-2xl font-bold">${stats.toCall}</div></div>
+                        <div class="bg-gray-100 p-3 rounded-xl text-center"><div class="text-sm">Perdus</div><div class="text-2xl font-bold">${stats.lost}</div></div>
+                    </div>
+                </div>
+                
+                <div class="bg-white p-3 rounded-xl shadow">
+                    <h3 class="font-bold mb-3">🔥 Top prospects</h3>
+                    <div class="space-y-2">
+                        ${contacts.sort((a,b) => (b.lead_score || 0) - (a.lead_score || 0)).slice(0, 5).map(c => `
+                            <div class="flex justify-between items-center p-2 bg-gray-50 rounded-lg">
+                                <div>
+                                    <div class="font-medium">${c.prenom || ''} ${c.nom || ''}</div>
+                                    <div class="text-xs text-gray-500">${c.societe || '-'}</div>
+                                </div>
+                                <div class="text-sm font-bold text-orange-600">🔥 ${c.lead_score || 0}%</div>
+                            </div>
+                        `).join('')}
+                    </div>
+                </div>
+            </div>
+        `;
+        
+        const ctx = document.getElementById('statsChart')?.getContext('2d');
+        if (ctx) {
+            if (charts) charts.destroy();
+            charts = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: ['Leads', 'Clients', 'À rappeler', 'Pas intéressé'],
+                    datasets: [{
+                        label: 'Nombre',
+                        data: [stats.leads, stats.clients, stats.toCall, stats.lost],
+                        backgroundColor: ['#3b82f6', '#10b981', '#f59e0b', '#6b7280'],
+                        borderRadius: 10
+                    }]
+                }
+            });
+        }
+    }
+    
+    function renderContacts(container) {
+        // Pagination
+        const start = (pagination.page - 1) * pagination.limit;
+        const end = start + pagination.limit;
+        const paginatedContacts = contacts.slice(start, end);
+        const totalPages = Math.ceil(contacts.length / pagination.limit);
+        
+        container.innerHTML = `
+            <div class="space-y-3">
+                <div class="flex gap-2">
+                    <div class="flex-1 relative">
+                        <i class="fas fa-search absolute left-3 top-3 text-gray-400"></i>
+                        <input type="text" id="searchInput" placeholder="Rechercher..." class="w-full pl-9 pr-3 py-2 border rounded-xl">
+                    </div>
+                    <select id="statusFilter" class="border rounded-xl px-3 py-2">
+                        <option value="all">Tous</option>
+                        <option value="lead">Leads</option>
+                        <option value="Client">Clients</option>
+                        <option value="À rappeler">À rappeler</option>
+                        <option value="Pas intéressé">Perdus</option>
+                    </select>
+                </div>
+                
+                <div class="flex gap-2">
+                    <button id="importBtn" class="flex-1 bg-green-600 text-white py-2 rounded-xl"><i class="fas fa-upload"></i> Importer</button>
+                    <button id="exportBtn" class="flex-1 bg-blue-600 text-white py-2 rounded-xl"><i class="fas fa-download"></i> Exporter</button>
+                    <button id="campaignBtn" class="flex-1 bg-purple-600 text-white py-2 rounded-xl"><i class="fas fa-bullhorn"></i> Campagne</button>
+                </div>
+                
+                <input type="file" id="fileInput" accept=".xlsx,.csv" style="display:none">
+                
+                <div id="contactList" class="space-y-2 max-h-[500px] overflow-y-auto">
+                    ${paginatedContacts.map(c => `
+                        <div class="bg-white p-3 rounded-xl shadow-sm border-l-4 ${c.status === 'Client' ? 'border-l-green-500' : c.status === 'À rappeler' ? 'border-l-yellow-500' : 'border-l-blue-500'}">
+                            <div class="flex justify-between items-start">
+                                <div class="flex-1">
+                                    <div class="font-bold">${c.prenom || ''} ${c.nom || ''}</div>
+                                    <div class="text-sm text-gray-500">${c.email || '-'} | ${c.phone || '-'}</div>
+                                    <div class="text-xs text-gray-400 mt-1">${c.societe || '-'} | Score: ${c.lead_score || 0}%</div>
+                                </div>
+                                <input type="checkbox" class="contact-select" data-id="${c.id}">
+                            </div>
+                            <div class="flex gap-2 mt-2">
+                                <button data-id="${c.id}" class="viewContactBtn text-indigo-600 text-sm"><i class="fas fa-eye"></i> Détail</button>
+                                <select data-id="${c.id}" class="statusSelect text-sm border rounded-lg px-2 py-1">
+                                    <option value="lead" ${c.status === 'lead' ? 'selected' : ''}>Lead</option>
+                                    <option value="Client" ${c.status === 'Client' ? 'selected' : ''}>Client</option>
+                                    <option value="À rappeler" ${c.status === 'À rappeler' ? 'selected' : ''}>À rappeler</option>
+                                    <option value="Pas intéressé" ${c.status === 'Pas intéressé' ? 'selected' : ''}>Pas intéressé</option>
+                                </select>
+                                <button data-id="${c.id}" class="msgBtn text-purple-600 text-sm"><i class="fas fa-comment"></i> IA</button>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+                
+                <!-- Pagination -->
+                <div class="flex justify-center gap-2 mt-4">
+                    <button id="prevPage" class="pagination-btn px-4 py-2 bg-gray-200 rounded-xl" ${pagination.page === 1 ? 'disabled' : ''}>◀</button>
+                    <span class="px-4 py-2">Page ${pagination.page} / ${totalPages || 1}</span>
+                    <button id="nextPage" class="pagination-btn px-4 py-2 bg-gray-200 rounded-xl" ${pagination.page === totalPages || totalPages === 0 ? 'disabled' : ''}>▶</button>
+                </div>
+            </div>
+        `;
+        
+        // Événements
+        document.getElementById('importBtn')?.addEventListener('click', () => document.getElementById('fileInput')?.click());
+        document.getElementById('fileInput')?.addEventListener('change', handleImport);
+        document.getElementById('exportBtn')?.addEventListener('click', handleExport);
+        document.getElementById('campaignBtn')?.addEventListener('click', () => showCampaignModal());
+        
+        document.getElementById('prevPage')?.addEventListener('click', () => {
+            if (pagination.page > 1) {
+                pagination.page--;
+                renderContacts(container);
+            }
+        });
+        
+        document.getElementById('nextPage')?.addEventListener('click', () => {
+            if (pagination.page < totalPages) {
+                pagination.page++;
+                renderContacts(container);
+            }
+        });
+        
+        // Sélection multiple
+        document.querySelectorAll('.contact-select').forEach(cb => {
+            cb.onchange = (e) => {
+                if (cb.checked) selectedContacts.add(cb.dataset.id);
+                else selectedContacts.delete(cb.dataset.id);
+            };
+        });
+        
+        document.querySelectorAll('.viewContactBtn').forEach(btn => {
+            btn.onclick = () => showContactDetail(btn.dataset.id, container);
+        });
+        
+        document.querySelectorAll('.statusSelect').forEach(select => {
+            select.onchange = async () => {
+                await supabase.from('contacts').update({ status: select.value }).eq('id', select.dataset.id);
+                showToast("Statut mis à jour", "success");
+                await loadDataFromCloud();
+                renderContacts(container);
+            };
+        });
+        
+        document.querySelectorAll('.msgBtn').forEach(btn => {
+            btn.onclick = async () => {
+                const contact = contacts.find(c => c.id === btn.dataset.id);
+                if (contact) showMessageOptions(contact);
+            };
+        });
+    }
+    
+    function renderKanban(container) {
+        const stages = [
+            { id: 'lead', name: '🟡 Leads', color: 'bg-blue-50' },
+            { id: 'À rappeler', name: '🔵 À rappeler', color: 'bg-yellow-50' },
+            { id: 'Client', name: '🟢 Clients', color: 'bg-green-50' },
+            { id: 'Pas intéressé', name: '⚫ Perdus', color: 'bg-gray-100' }
+        ];
+        
+        container.innerHTML = `
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-3 overflow-x-auto">
+                ${stages.map(stage => `
+                    <div class="bg-gray-50 rounded-xl p-3">
+                        <div class="font-bold mb-3 text-center">${stage.name}</div>
+                        <div id="kanban-${stage.id}" class="kanban-column space-y-2 min-h-[400px]" data-stage="${stage.id}">
+                            ${contacts.filter(c => (c.status || 'lead') === stage.id).map(c => `
+                                <div class="kanban-card bg-white p-3 rounded-lg shadow-sm" data-id="${c.id}">
+                                    <div class="font-medium">${c.prenom || ''} ${c.nom || ''}</div>
+                                    <div class="text-xs text-gray-500">${c.societe || '-'}</div>
+                                    <div class="text-xs text-orange-500 mt-1">Score: ${c.lead_score || 0}%</div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+        
+        // Initialiser SortableJS pour le drag & drop
+        setTimeout(() => {
+            for (const stage of stages) {
+                const column = document.getElementById(`kanban-${stage.id}`);
+                if (column) {
+                    new Sortable(column, {
+                        group: 'kanban',
+                        animation: 200,
+                        onEnd: async (evt) => {
+                            const contactId = evt.item.dataset.id;
+                            const newStage = evt.to.dataset.stage;
+                            if (contactId && newStage) {
+                                await supabase.from('contacts').update({ status: newStage }).eq('id', contactId);
+                                showToast(`Contact déplacé vers ${newStage}`, "success");
+                                await loadDataFromCloud();
+                                renderKanban(container);
+                            }
+                        }
+                    });
+                }
+            }
+        }, 100);
+    }
+    
+    function renderCampaigns(container) {
+        container.innerHTML = `
+            <div class="space-y-3">
+                <button id="newCampaignBtn" class="w-full bg-purple-600 text-white py-3 rounded-xl">
+                    <i class="fas fa-plus"></i> Nouvelle campagne
+                </button>
+                
+                <div class="space-y-2">
+                    <h3 class="font-bold">Campagnes récentes</h3>
+                    ${campaigns.map(c => `
+                        <div class="bg-white p-3 rounded-xl shadow">
+                            <div class="font-bold">${c.name}</div>
+                            <div class="text-sm text-gray-500">${c.type} | ${c.sent_count}/${c.contact_ids.length} envoyés</div>
+                            <div class="text-xs text-gray-400">${new Date(c.created_at).toLocaleString()}</div>
+                            <div class="mt-2 text-xs ${c.status === 'completed' ? 'text-green-600' : 'text-yellow-600'}">Statut: ${c.status}</div>
+                        </div>
+                    `).join('')}
+                    ${campaigns.length === 0 ? '<div class="text-center text-gray-500 py-8">Aucune campagne</div>' : ''}
+                </div>
+            </div>
+        `;
+        
+        document.getElementById('newCampaignBtn')?.addEventListener('click', () => showCampaignModal());
+    }
+    
+    function showCampaignModal() {
+        const selected = Array.from(selectedContacts);
+        const contactList = selected.length ? selected : contacts.slice(0, 50).map(c => c.id);
+        
+        const modal = document.createElement('div');
+        modal.className = 'fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4';
+        modal.innerHTML = `
+            <div class="bg-white rounded-xl max-w-md w-full">
+                <div class="p-4 border-b">
+                    <h3 class="font-bold">📢 Nouvelle campagne</h3>
+                </div>
+                <div class="p-4 space-y-3">
+                    <input type="text" id="campaignName" placeholder="Nom de la campagne" class="w-full border rounded-lg p-2">
+                    <select id="campaignType" class="w-full border rounded-lg p-2">
+                        <option value="whatsapp">WhatsApp</option>
+                        <option value="sms">SMS</option>
+                    </select>
+                    <textarea id="campaignMessage" rows="4" placeholder="Message (utilisez {prenom}, {nom}, {societe})" class="w-full border rounded-lg p-2"></textarea>
+                    <div class="text-sm text-gray-500">${contactList.length} contacts concernés</div>
+                    <button id="createCampaign" class="w-full bg-purple-600 text-white py-2 rounded-lg">Lancer la campagne</button>
+                </div>
+                <div class="p-3 border-t">
+                    <button id="closeModal" class="w-full bg-gray-200 py-2 rounded-lg">Annuler</button>
+                </div>
+            </div>
+        `;
+        
+        document.body.appendChild(modal);
+        
+        document.getElementById('createCampaign').onclick = () => {
+            const name = document.getElementById('campaignName').value;
+            const type = document.getElementById('campaignType').value;
+            const message = document.getElementById('campaignMessage').value;
+            
+            if (name && message) {
+                createCampaign(name, contactList, message, type);
+                modal.remove();
+                switchPage('campaigns');
+            } else {
+                showToast("Veuillez remplir tous les champs", "error");
+            }
+        };
+        
+        document.getElementById('closeModal').onclick = () => modal.remove();
+    }
+    
+    function renderIAPage(container) {
+        const hotProspects = contacts.sort((a,b) => (b.lead_score || 0) - (a.lead_score || 0)).slice(0, 10);
+        
+        container.innerHTML = `
+            <div class="space-y-4">
+                <div class="bg-gradient-to-r from-purple-500 to-indigo-600 text-white rounded-xl p-5">
+                    <div class="flex items-center gap-2 mb-2">
+                        <i class="fas fa-robot text-2xl"></i>
+                        <span class="text-sm">IA Intelligence Artificielle</span>
+                    </div>
+                    <div class="text-lg font-bold">🎯 Analyse des prospects</div>
+                    <p class="text-sm mt-2">L'IA analyse automatiquement vos contacts et vous suggère les meilleures actions.</p>
+                    <button id="refreshScores" class="mt-3 bg-white/20 px-4 py-2 rounded-lg text-sm">⟳ Recalculer les scores</button>
+                </div>
+                
+                <div class="bg-white rounded-xl p-4 shadow">
+                    <h3 class="font-bold mb-3">🔥 Top 10 prospects chauds</h3>
+                    <div class="space-y-2">
+                        ${hotProspects.map((c, idx) => `
+                            <div class="flex justify-between items-center p-2 border-b">
+                                <div>
+                                    <div class="font-medium">${idx + 1}. ${c.prenom || ''} ${c.nom || ''}</div>
+                                    <div class="text-xs text-gray-500">${c.societe || '-'}</div>
+                                </div>
+                                <div class="text-right">
+                                    <div class="text-sm font-bold text-orange-600">Score: ${c.lead_score || 0}%</div>
+                                    <button data-id="${c.id}" class="viewFromIA text-xs text-indigo-600">Voir</button>
+                                </div>
+                            </div>
+                        `).join('')}
+                    </div>
+                </div>
+                
+                <div class="bg-white rounded-xl p-4 shadow">
+                    <h3 class="font-bold mb-3">💡 Conseils IA</h3>
+                    <ul class="space-y-2 text-sm">
+                        <li class="flex gap-2"><i class="fas fa-check-circle text-green-500"></i> Relancez les prospects avec un score > 70%</li>
+                        <li class="flex gap-2"><i class="fas fa-clock text-yellow-500"></i> 32 contacts sans activité depuis 15 jours</li>
+                        <li class="flex gap-2"><i class="fas fa-trophy text-purple-500"></i> Votre taux de conversion est de ${contacts.length ? ((contacts.filter(c => c.status === 'Client').length / contacts.length) * 100).toFixed(1) : 0}%</li>
+                    </ul>
+                </div>
+            </div>
+        `;
+        
+        document.getElementById('refreshScores')?.addEventListener('click', async () => {
+            await updateAllLeadScores();
+            await loadDataFromCloud();
+            renderIAPage(container);
+            showToast("Scores IA recalculés", "success");
+        });
+        
+        document.querySelectorAll('.viewFromIA').forEach(btn => {
+            btn.onclick = () => showContactDetail(btn.dataset.id, container);
+        });
+    }
+    
+    async function showContactDetail(contactId, container) {
+        const contact = contacts.find(c => c.id === contactId);
+        if (!contact) return;
+        
+        const contactActivities = activities.filter(a => a.contact_id === contactId);
+        
+        container.innerHTML = `
+            <div class="space-y-3">
+                <button id="backBtn" class="text-indigo-600"><i class="fas fa-arrow-left"></i> Retour</button>
+                
+                <div class="bg-white rounded-xl p-4 shadow">
+                    <h2 class="text-xl font-bold">${contact.prenom || ''} ${contact.nom || ''}</h2>
+                    <p class="text-gray-500">${contact.poste || 'Sans poste'} - ${contact.societe || 'Sans société'}</p>
+                    
+                    <div class="mt-4 space-y-2">
+                        <div><i class="fas fa-envelope w-6"></i> ${contact.email || '-'}</div>
+                        <div><i class="fas fa-phone w-6"></i> ${contact.phone || '-'}</div>
+                        <div><i class="fas fa-building w-6"></i> ${contact.societe || '-'}</div>
+                        <div><i class="fas fa-map-marker-alt w-6"></i> ${contact.adresse || ''} ${contact.ville || ''}</div>
+                        <div><i class="fas fa-chart-line w-6"></i> Score IA: ${contact.lead_score || 0}%</div>
+                        <div><i class="fas fa-euro-sign w-6"></i> CA estimé: ${(contact.ca_estime || 0).toLocaleString()}€</div>
+                    </div>
+                    
+                    <div class="mt-4">
+                        <h3 class="font-bold mb-2">📝 Notes</h3>
+                        <textarea id="contactNotes" class="w-full border rounded-lg p-2" rows="3">${contact.notes || ''}</textarea>
+                        <button id="saveNotes" class="mt-1 bg-gray-200 px-3 py-1 rounded text-sm">Enregistrer</button>
+                    </div>
+                    
+                    <div class="mt-4">
+                        <h3 class="font-bold mb-2">📜 Historique (${contactActivities.length})</h3>
+                        <div class="space-y-2 max-h-60 overflow-y-auto">
+                            ${contactActivities.slice(0, 20).map(a => `
+                                <div class="text-sm border-b pb-2">
+                                    <div class="flex justify-between">
+                                        <span class="font-medium">${a.type === 'whatsapp' ? '💬 WhatsApp' : a.type === 'email' ? '📧 Email' : '📝 Autre'}</span>
+                                        <span class="text-xs text-gray-400">${new Date(a.created_at).toLocaleString()}</span>
+                                    </div>
+                                    <div class="text-gray-600 text-xs">${a.message?.substring(0, 100)}</div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="flex gap-2">
+                    <button id="sendEmailDetail" class="flex-1 bg-blue-500 text-white py-2 rounded-xl"><i class="fas fa-envelope"></i> Email IA</button>
+                    <button id="sendWhatsAppDetail" class="flex-1 bg-green-500 text-white py-2 rounded-xl"><i class="fab fa-whatsapp"></i> WhatsApp</button>
+                </div>
+            </div>
+        `;
+        
+        document.getElementById('backBtn').onclick = () => switchPage(currentPage);
+        
+        document.getElementById('saveNotes')?.addEventListener('click', async () => {
+            const notes = document.getElementById('contactNotes').value;
+            await supabase.from('contacts').update({ notes }).eq('id', contactId);
+            showToast("Notes enregistrées", "success");
+        });
+        
+        document.getElementById('sendEmailDetail')?.addEventListener('click', async () => {
+            const message = await generateAIMessageForContact(contact, 'email');
+            sendRealEmail(contact.email, "Proposition CRM", message, contactId);
+        });
+        
+        document.getElementById('sendWhatsAppDetail')?.addEventListener('click', async () => {
+            const message = await generateAIMessageForContact(contact, 'whatsapp');
+            if (contact.phone) {
+                window.open(`https://wa.me/${contact.phone.replace(/\D/g, '')}?text=${encodeURIComponent(message)}`, '_blank');
+                await supabase.from('activities').insert({
+                    contact_id: contactId,
+                    user_id: currentUser.id,
+                    type: 'whatsapp',
+                    message: `Message WhatsApp envoyé: ${message.substring(0, 100)}`
+                });
+            } else {
+                showToast("Numéro de téléphone manquant", "error");
+            }
+        });
+    }
+    
+    async function showMessageOptions(contact) {
+        showToast("🤖 Génération du message IA en cours...", "info");
+        const emailMsg = await generateAIMessageForContact(contact, 'email');
+        const whatsappMsg = await generateAIMessageForContact(contact, 'whatsapp');
+        
+        const modal = document.createElement('div');
+        modal.className = 'fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4';
+        modal.innerHTML = `
+            <div class="bg-white rounded-xl max-w-md w-full max-h-[80vh] overflow-y-auto">
+                <div class="p-4 border-b">
+                    <h3 class="font-bold">💬 Messages IA pour ${contact.prenom || contact.nom}</h3>
+                </div>
+                <div class="p-4 space-y-4">
+                    <div class="border rounded-lg p-3">
+                        <div class="font-semibold text-blue-600">📧 Email</div>
+                        <div class="text-sm bg-gray-50 p-2 rounded my-2 whitespace-pre-wrap">${emailMsg}</div>
+                        <button data-msg="${encodeURIComponent(emailMsg)}" data-type="email" class="sendMsgBtn w-full bg-blue-500 text-white py-2 rounded-lg">📋 Copier</button>
+                    </div>
+                    <div class="border rounded-lg p-3">
+                        <div class="font-semibold text-green-600">💬 WhatsApp</div>
+                        <div class="text-sm bg-gray-50 p-2 rounded my-2">${whatsappMsg}</div>
+                        <button data-msg="${encodeURIComponent(whatsappMsg)}" data-type="whatsapp" data-phone="${contact.phone}" class="sendMsgBtn w-full bg-green-500 text-white py-2 rounded-lg">📲 Ouvrir WhatsApp</button>
+                    </div>
+                </div>
+                <div class="p-3 border-t">
+                    <button id="closeModal" class="w-full bg-gray-200 py-2 rounded-lg">Fermer</button>
+                </div>
+            </div>
+        `;
+        
+        document.body.appendChild(modal);
+        
+        document.querySelectorAll('.sendMsgBtn').forEach(btn => {
+            btn.onclick = () => {
+                const msg = decodeURIComponent(btn.dataset.msg);
+                if (btn.dataset.type === 'whatsapp' && btn.dataset.phone) {
+                    window.open(`https://wa.me/${btn.dataset.phone.replace(/\D/g, '')}?text=${encodeURIComponent(msg)}`, '_blank');
+                } else {
+                    navigator.clipboard.writeText(msg);
+                    showToast("Message copié", "success");
+                }
+                modal.remove();
+            };
+        });
+        
+        document.getElementById('closeModal').onclick = () => modal.remove();
+    }
+    
+    async function handleImport(event) {
+        const file = event.target.files[0];
+        if (!file) return;
+        
+        showToast("📥 Import en cours...", "info");
+        
+        const result = await importExcelFile(file, (current, total) => {
+            console.log(`Progression: ${current}/${total}`);
+        });
+        
+        showToast(`✅ ${result.inserted} contacts importés, ${result.errors.length} ignorés`, result.inserted > 0 ? "success" : "warning");
+        await loadDataFromCloud();
+        switchPage('contacts');
+        event.target.value = '';
+    }
+    
+    function handleExport() {
+        const ws = XLSX.utils.json_to_sheet(contacts);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "CRM_Export");
+        XLSX.writeFile(wb, `crm_export_${new Date().toISOString().slice(0, 19)}.xlsx`);
+        showToast("Export terminé", "success");
+    }
+    
+    // ============ DÉMARRAGE ============
+    initSupabase();
+</script>
+</body>
+</html>
